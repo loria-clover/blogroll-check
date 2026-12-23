@@ -135,19 +135,47 @@ def discover_feed(html: bytes, base_url: str) -> str:
 _DATE_TAGS = ("pubDate", "published", "updated", "date", "{http://purl.org/dc/elements/1.1/}date")
 
 
-def latest_feed_date(body: bytes) -> datetime | None:
-    """Newest item date from an RSS/Atom feed, or None."""
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _feed_root(body: bytes) -> ET.Element | None:
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
         return None
-    dates: list[datetime] = []
-    for el in root.iter():
-        tag = el.tag.rsplit("}", 1)[-1]
-        if tag in ("pubDate", "published", "updated", "date") and el.text:
-            dt = _parse_date(el.text.strip())
-            if dt:
-                dates.append(dt)
+    kind = _local_name(root.tag)
+    if kind == "rss" and any(_local_name(el.tag) == "channel" for el in root):
+        return root
+    if kind == "feed" and root.tag.startswith("{http://www.w3.org/2005/Atom}"):
+        return root
+    if kind == "RDF" and any(
+        el.tag == "{http://purl.org/rss/1.0/}channel" for el in root
+    ):
+        return root
+    return None
+
+
+def latest_feed_date(body: bytes) -> datetime | None:
+    """Newest item date, excluding feed/channel metadata."""
+    root = _feed_root(body)
+    if root is None:
+        return None
+    kind = _local_name(root.tag)
+    if kind == "rss":
+        containers = (el for el in root if _local_name(el.tag) == "channel")
+        entries = (item for channel in containers for item in channel
+                   if _local_name(item.tag) == "item")
+    else:
+        entry_tag = "entry" if kind == "feed" else "item"
+        entries = (item for item in root if _local_name(item.tag) == entry_tag)
+    dates = []
+    for entry in entries:
+        for el in entry:
+            if _local_name(el.tag) in ("pubDate", "published", "updated", "date") and el.text:
+                dt = _parse_date(el.text.strip())
+                if dt:
+                    dates.append(dt)
     return max(dates) if dates else None
 
 
@@ -190,12 +218,14 @@ def check_link(link: Link, timeout: float = 10.0, now: datetime | None = None) -
             if not r.avatar_ok:
                 r.problems.append(f"头像打不开（HTTP {a_status}）")
             elif a_type and not (a_type.startswith("image/") or "svg" in a_type):
+                r.avatar_ok = False
                 r.problems.append(f"头像不是图片（{a_type}）")
         except Exception as e:
             r.avatar_ok = False
             r.problems.append(f"头像打不开：{e}")
 
     feed_url = discover_feed(body, final_url) if "html" in ctype or not ctype else ""
+    feed_probed = False                     # candidate probing already fetched+validated it
     if not feed_url:
         origin = urllib.parse.urlunparse(urllib.parse.urlparse(final_url)._replace(path="", query="", fragment=""))
         for cand in FEED_CANDIDATES:
@@ -203,18 +233,21 @@ def check_link(link: Link, timeout: float = 10.0, now: datetime | None = None) -
                 s, _, b, _ = fetch(origin + cand, timeout)
             except Exception:
                 continue
-            if s < 400 and latest_feed_date(b):
+            if s < 400 and _feed_root(b) is not None:
                 feed_url = origin + cand
+                feed_probed = True
                 r.feed_url, r.latest_post = feed_url, _fmt(latest_feed_date(b))
                 break
-    if feed_url and not r.latest_post:
+    if feed_url and not r.latest_post and not feed_probed:
         try:
             s, _, b, _ = fetch(feed_url, timeout)
-            if s < 400:
+            if s < 400 and _feed_root(b) is not None:
                 r.feed_url = feed_url
                 dt = latest_feed_date(b)
                 if dt:
                     r.latest_post = _fmt(dt)
+            elif s < 400:
+                r.problems.append(f"RSS 返回的不是有效 Feed：{feed_url}")
             else:
                 r.problems.append(f"RSS 打不开（HTTP {s}）：{feed_url}")
         except Exception as e:
